@@ -9,7 +9,7 @@ documentation = "https://docs.rs/jvm-link"
 readme = "README.md"
 keywords = ["java", "jni", "jvm", "windows"]
 categories = ["api-bindings"]
-include = ["/src/**", "/config.toml", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/spec/**"]
+include = ["/src/**", "/config.toml", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/docs/**"]
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"

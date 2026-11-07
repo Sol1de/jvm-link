@@ -7,8 +7,8 @@ opaque public Connection, Java 21 admission, Windows discovery, attachment scope
 and retryable shutdown.
 See [README.md](README.md).
 
-Before implementation, read the [specification index](spec/README.md) and its
-linked documents, then [src/lib.rs](src/lib.rs) for the compilable public contract.
+Before implementation, read the [documentation index](docs/README.md) and its
+linked guides, then the Rust API documentation and [src/lib.rs](src/lib.rs).
 Implement the requested ticket only; use Kaneo for ticket scope and dependencies.
 
 # Setup & commands
@@ -37,10 +37,10 @@ checks, documentation, packaging and the Java 21 host with and without JVMTI.
   assume `GetVersion` identifies Java or silently assume Java 21 on detection failure.
 - Initially admit only Java 21. Add another supported version only with a
   compatibility review and dedicated real-JVM tests.
-- When implementing the runtime, replace `ConnectionContract` with inherent
-  methods on an opaque `Connection`; transfer its compile-time checks to the real API.
-- Keep detailed decisions in `spec/`. If an implementation changes the
-  public contract or a design decision, update the relevant specification and
+- Keep `Connection` opaque with inherent methods and preserve its compile-time
+  lifetime/thread checks.
+- Keep detailed decisions in `docs/`. If an implementation changes the
+  public contract or a design decision, update the relevant guide and
   signatures/tests in the same change. Keep this file a short implementation guide.
 
 # Testing
@@ -65,7 +65,7 @@ checks, documentation, packaging and the Java 21 host with and without JVMTI.
   threads as daemons; detach only attachments owned by this crate on their owner thread.
 - Preserve nested scope ownership and cleanup on errors and unwinding. Do not hold
   a connection-wide lock while executing Java or user callbacks.
-- Preserve pre-existing Java exceptions. Follow the design's structured error
+- Preserve pre-existing Java exceptions. Follow the usage guide's structured error
   policy for exceptions produced by operations and for simultaneous cleanup failures.
 - Make connection shutdown explicit, idempotent and retryable. Reject new scopes while closing,
   let admitted scopes finish, and retain ownership when cleanup fails.
