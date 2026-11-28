@@ -6,6 +6,12 @@ public final class DiscoveryHost {
         throw new IllegalStateException("host operation failed");
     }
 
+    public static final class RetransformTarget {
+        public static int value() {
+            return 1;
+        }
+    }
+
     public static void main(String[] args) {
         if (Runtime.version().feature() != 21) {
             throw new AssertionError("This technical host requires Java 21");

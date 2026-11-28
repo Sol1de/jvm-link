@@ -12,7 +12,8 @@ the internal boundaries and choices that maintainers need to preserve.
 | `src/vm_lookup.rs` | Discovery through the loaded DLL and validation of returned VM pointers. |
 | `src/scope.rs` | Thread attachment ownership, local frames, exceptions and shared cleanup tracking. |
 | `src/config.rs` | Embedded configuration parsing and validation. |
-| `src/jvmti.rs` | Optional JVMTI session ownership, capabilities and retryable disposal. |
+| `src/jvmti.rs` | Optional JVMTI session ownership, capabilities, retransformation and retryable disposal. |
+| `src/jvmti/class_file_load.rs` | Class file hook dispatch, bytecode handoff and callback draining. |
 
 Implementation modules are private. `Connection` exposes inherent methods;
 no public backend trait or raw VM accessor is required.
@@ -135,7 +136,28 @@ are reported once. Connection Drop can retry but never consumes unreported error
 The queue survives connection destruction. An exited owner cannot be repaired
 remotely; explicit cleanup must finish before that thread exits.
 
-Callback/event support would require a separate design for state lifetime,
-reentrancy, panic containment, disabling events and draining callbacks before
-disposal or unloading. The current JVMTI API installs no callbacks, event
-notifications or agent entry points.
+## Class file hooks
+
+The session can enable `ClassFileLoadHook` after a successful explicit request
+for `can_retransform_classes`. JVMTI requires that capability before the
+environment first enables the event. `RetransformClasses` uses the existing JNI
+scope machinery and borrows class handles for the duration of the call.
+
+The JVM receives a static trampoline. A registry maps environment addresses to
+shared registrations and releases its lock before dispatch. The session publishes
+the Rust registration before enabling the event and removes and drains it if
+activation fails. A per-registration read guard holds the hook and its JVMTI
+allocation function through each call,
+including transfer of any replacement bytes. Readers may run concurrently.
+The trampoline catches unwinding panics and uses thread-local state to suppress
+nested dispatch and reject reentrant session operations. It passes only borrowed
+class data to Rust and writes output pointers only after a successful JVMTI
+allocation and copy. The JVM owns the replacement buffer after handoff.
+
+Disable and close remove the registration from lookup, then take its write
+lock to drain readers and remove the hook. A late trampoline either sees no
+registration or finds the existing registration empty after draining. The
+callback capture is released outside the locks. The session then disables the
+JVM event. Failed disable retains the environment and native enablement state
+for retry. After successful disable, a failed disposal retries only disposal.
+Both stages use the same owner-thread cleanup registry when session Drop fails.

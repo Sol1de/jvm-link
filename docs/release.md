@@ -65,10 +65,11 @@ The host checks:
 - Shutdown inside an operation, rejection while Closing, active-scope preservation,
   repeated/concurrent close and rejection after close.
 - With JVMTI, sessions on borrowed and native threads, capability requests,
-  explicit/repeated close and Drop.
+  explicit/repeated close and Drop. The host also checks a callback panic,
+  retransformation of an already loaded class, and restoration after disable.
 
-Detach/disposal failures and owner-thread retries use injected unit tests;
-they are not real-JVM failure tests. Changing the version property on Java 21
+Detach, event-disable and disposal failures, callback draining and owner-thread
+retries use injected unit tests. Changing the version property on Java 21
 checks admission policy but does not establish Java 8/17 support.
 
 ## Continuous integration

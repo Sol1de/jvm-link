@@ -33,8 +33,7 @@
 //! Pending host exceptions are preserved. Operation exceptions are cleared and
 //! returned as [`Error::JavaException`], retaining their global throwable and
 //! any operation error. Cleanup errors retain ownership for explicit retry.
-//! With feature `jvmti`, sessions require the same cleanup discipline and expose
-//! no callbacks or event notifications.
+//! With feature `jvmti`, sessions also support class file hooks and retransformation.
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 compile_error!("jvm-link targets Windows x64 only.");
@@ -51,7 +50,7 @@ mod vm_lookup;
 #[cfg(feature = "jvmti")]
 mod jvmti;
 #[cfg(feature = "jvmti")]
-pub use jvmti::{JvmtiCapabilities, JvmtiSession};
+pub use jvmti::{ClassFileLoad, JvmtiCapabilities, JvmtiSession};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -78,6 +77,16 @@ pub enum Error {
     },
     #[cfg(feature = "jvmti")]
     InvalidJvmtiEnvironment,
+    #[cfg(feature = "jvmti")]
+    JvmtiSessionNotOpen,
+    #[cfg(feature = "jvmti")]
+    JvmtiRetransformCapabilityRequired,
+    #[cfg(feature = "jvmti")]
+    ClassFileLoadHookAlreadyEnabled,
+    #[cfg(feature = "jvmti")]
+    JvmtiCallFromClassFileLoadHook,
+    #[cfg(feature = "jvmti")]
+    TooManyClasses,
     Discovery(DiscoveryError),
     /// Validation failed with outstanding cleanup. Only `close` is permitted on
     /// the retained connection; retry on the owning thread before releasing it.

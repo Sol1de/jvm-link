@@ -33,7 +33,10 @@ pub unsafe extern "system" fn Java_DiscoveryHost_check(
         exercise_cycles(vm);
         exercise_shutdown(vm);
         #[cfg(feature = "jvmti-checks")]
-        exercise_jvmti(vm);
+        {
+            exercise_jvmti(vm);
+            exercise_retransformation();
+        }
         exercise_scopes(vm, false);
         let address = expected as usize;
         std::thread::spawn(move || {
@@ -148,6 +151,84 @@ unsafe fn exercise_shutdown(vm: std::ptr::NonNull<jni::sys::JavaVM>) {
 unsafe fn status(vm: std::ptr::NonNull<jni::sys::JavaVM>) -> i32 {
     let mut env = std::ptr::null_mut();
     unsafe { ((**vm.as_ptr()).v1_2.GetEnv)(vm.as_ptr(), &mut env, config::get().jni_version()) }
+}
+
+#[cfg(feature = "jvmti-checks")]
+unsafe fn exercise_retransformation() {
+    use jni::jni_str;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let connection = unsafe { Connection::connect_existing().unwrap() };
+    let mut session = connection.jvmti_session().unwrap();
+    connection
+        .with_env(|env| {
+            let target = env.find_class(jni_str!("DiscoveryHost$RetransformTarget"))?;
+            let value = |env: &mut jni::Env<'_>| {
+                env.call_static_method(&target, jni_str!("value"), jni::jni_sig!("()I"), &[])?
+                    .i()
+            };
+            assert_eq!(value(env)?, 1);
+            let mut caps = jvm_link::JvmtiCapabilities::default();
+            caps.set_can_retransform_classes(true);
+            session.open(&caps)?;
+
+            let matches_target = |event: &jvm_link::ClassFileLoad<'_>| {
+                event.redefining
+                    && event
+                        .name
+                        .is_some_and(|name| name.to_bytes() == b"DiscoveryHost$RetransformTarget")
+            };
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&calls);
+            session.enable_class_file_load_hook(move |event| {
+                if matches_target(&event) {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    panic!("expected ClassFileLoadHook panic");
+                }
+                None
+            })?;
+            session.retransform_classes(&[&target])?;
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(value(env)?, 1);
+            session.disable_class_file_load_hook()?;
+
+            let observed = Arc::clone(&calls);
+            session.enable_class_file_load_hook(move |event| {
+                if !matches_target(&event) {
+                    return None;
+                }
+                let mut bytes = event.bytes.to_vec();
+                // javac emits iconst_1; ireturn for the fixture's only method body.
+                let offset = bytes.windows(2).position(|op| op == [0x04, 0xac])?;
+                bytes[offset] = 0x05;
+                observed.fetch_add(1, Ordering::Relaxed);
+                Some(bytes)
+            })?;
+            session.retransform_classes(&[&target])?;
+            assert_eq!(value(env)?, 2);
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            session.disable_class_file_load_hook()?;
+            assert_eq!(value(env)?, 2);
+            session.retransform_classes(&[&target])?;
+            assert_eq!(value(env)?, 1);
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+            let capture = Arc::new(());
+            let released = Arc::downgrade(&capture);
+            session.enable_class_file_load_hook(move |_| {
+                let _capture = &capture;
+                None
+            })?;
+            session.close()?;
+            assert!(released.upgrade().is_none());
+            assert_eq!(value(env)?, 1);
+            session.close()
+        })
+        .unwrap();
+    connection.close().unwrap();
 }
 
 unsafe fn exercise_cycles(vm: std::ptr::NonNull<jni::sys::JavaVM>) {
