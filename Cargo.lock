@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "jvm-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jni",
  "jvmti-bindings",

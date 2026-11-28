@@ -15,7 +15,7 @@ Add the dependency to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-jvm-link = "0.1"
+jvm-link = "0.2"
 ```
 
 Run from native code inside a host process that has already loaded `jvm.dll`

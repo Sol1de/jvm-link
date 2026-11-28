@@ -1,8 +1,11 @@
-//! Callback-free JVMTI ownership, independent of JNI reference management.
+//! JVMTI ownership, independent of JNI reference management.
 use crate::{Error, Result, connection::Admission, scope};
-use jni::sys;
+use jni::{objects::JClass, sys};
 use jvmti_bindings::sys::jvmti as raw;
 use std::ptr::NonNull;
+
+mod class_file_load;
+pub use class_file_load::ClassFileLoad;
 
 /// Explicit capability bits. Availability is determined by the Java 21 host.
 pub use raw::jvmtiCapabilities as JvmtiCapabilities;
@@ -11,7 +14,7 @@ pub use raw::jvmtiCapabilities as JvmtiCapabilities;
 ///
 /// Create with `Connection::jvmti_session`, then call `open`. Opening is separate
 /// so even failed initialization leaves an owner available for cleanup retries.
-/// No callbacks or event notifications are installed and no raw handle is exposed.
+/// No events are enabled by default. The session exposes no raw handle.
 /// Explicitly retry `close` before dropping a session. If Drop cleanup fails,
 /// its environment and error remain owned by the VM cleanup registry. Retry
 /// `Connection::close` on this thread, even through a later connection to that VM.
@@ -44,7 +47,11 @@ pub struct JvmtiSession<'connection> {
     closing: bool,
 }
 
-struct Environment(NonNull<raw::jvmtiEnv>);
+struct Environment {
+    pointer: NonNull<raw::jvmtiEnv>,
+    can_retransform: bool,
+    hook_enabled: bool,
+}
 
 impl<'connection> JvmtiSession<'connection> {
     pub(crate) fn new(vm: NonNull<sys::JavaVM>, admission: Admission<'connection>) -> Self {
@@ -60,6 +67,7 @@ impl<'connection> JvmtiSession<'connection> {
     /// none. Further calls add capabilities to the same environment, never replace
     /// it. On any error, ownership remains here; retry or explicitly close.
     pub fn open(&mut self, capabilities: &JvmtiCapabilities) -> Result<()> {
+        class_file_load::reject_reentrant_call()?;
         if self.admission.is_none() {
             return Err(Error::Closed);
         }
@@ -72,12 +80,112 @@ impl<'connection> JvmtiSession<'connection> {
                 if self.environment.is_none() {
                     self.environment = Some(Environment::open(vm)?);
                 }
-                self.environment
-                    .as_ref()
-                    .unwrap()
-                    .add_capabilities(capabilities)
+                let environment = self.environment.as_mut().unwrap();
+                environment.add_capabilities(capabilities)?;
+                environment.can_retransform |= capabilities.can_retransform_classes();
+                Ok(())
             })
         }
+    }
+
+    /// Enables the global `ClassFileLoadHook` for this environment. First request
+    /// `can_retransform_classes` explicitly via [Self::open].
+    ///
+    /// The callback may run concurrently on JVM threads. Return `None` to pass
+    /// the bytes through or `Some(bytes)` to give JVMTI a replacement. An unwinding
+    /// panic, unusable output length or failed allocation passes the input through.
+    /// Nested hooks on the same thread are skipped. Keep the callback independent
+    /// of Java calls and work that waits for the session owner or JVM progress.
+    /// Session operations from inside the hook return
+    /// [Error::JvmtiCallFromClassFileLoadHook].
+    ///
+    /// Disable the old hook before installing another. If this returns a JNI cleanup
+    /// error after successful enablement, the hook is active and must be disabled
+    /// or closed explicitly.
+    ///
+    /// ```
+    /// # use jvm_link::{JvmtiCapabilities, JvmtiSession, Result};
+    /// fn observe(session: &mut JvmtiSession<'_>) -> Result<()> {
+    ///     let mut caps = JvmtiCapabilities::default();
+    ///     caps.set_can_retransform_classes(true);
+    ///     session.open(&caps)?;
+    ///     session.enable_class_file_load_hook(|_| None)?;
+    ///     session.disable_class_file_load_hook()
+    /// }
+    /// ```
+    pub fn enable_class_file_load_hook(
+        &mut self,
+        callback: impl for<'a> Fn(ClassFileLoad<'a>) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Result<()> {
+        let environment = self.open_environment()?;
+        if environment.hook_enabled {
+            return Err(Error::ClassFileLoadHookAlreadyEnabled);
+        }
+        if !environment.can_retransform {
+            return Err(Error::JvmtiRetransformCapabilityRequired);
+        }
+        let vm = self.vm;
+        let environment = self.environment.as_mut().unwrap();
+        unsafe {
+            scope::with_env(vm, |_| {
+                let allocate = class_file_load::install(environment)?;
+                class_file_load::start(environment.pointer, allocate, callback);
+                if let Err(error) = environment.set_hook_mode(raw::JVMTI_ENABLE) {
+                    class_file_load::stop(environment.pointer);
+                    return Err(error);
+                }
+                environment.hook_enabled = true;
+                Ok(())
+            })
+        }
+    }
+
+    /// Stops admitting calls to the hook and waits for active calls to finish,
+    /// then disables the JVM event. If JNI or JVMTI fails, retry this method or
+    /// close the session. The Rust hook stays inactive. If only detachment failed,
+    /// the retry finishes attachment cleanup without disabling the event again.
+    pub fn disable_class_file_load_hook(&mut self) -> Result<()> {
+        if !self.open_environment()?.hook_enabled {
+            return unsafe { scope::retry_cleanup(self.vm) };
+        }
+        let vm = self.vm;
+        let environment = self.environment.as_mut().unwrap();
+        class_file_load::stop(environment.pointer);
+        unsafe { scope::with_env(vm, |_| environment.disable_hook()) }
+    }
+
+    /// Retransforms the supplied local classes or dereferenced class globals
+    /// synchronously. The JVM requires `can_retransform_classes` and reports
+    /// unsupported classes or transformations as [Error::Jvmti]. A hook is
+    /// optional. Disable it and retransform again to remove its changes, subject
+    /// to transformations installed by other JVMTI environments.
+    pub fn retransform_classes(&self, classes: &[&JClass<'_>]) -> Result<()> {
+        let environment = self.open_environment()?;
+        let count = class_count(classes.len())?;
+        let function = environment
+            .table()
+            .RetransformClasses
+            .ok_or(Error::InvalidJvmtiEnvironment)?;
+        let classes: Vec<_> = classes.iter().map(|class| class.as_raw().cast()).collect();
+        unsafe {
+            scope::with_env(self.vm, |_| {
+                check(
+                    "RetransformClasses",
+                    function(environment.pointer.as_ptr(), count, classes.as_ptr()),
+                )
+            })
+        }
+    }
+
+    fn open_environment(&self) -> Result<&Environment> {
+        class_file_load::reject_reentrant_call()?;
+        if self.admission.is_none() {
+            return Err(Error::Closed);
+        }
+        if self.closing {
+            return Err(Error::Closing);
+        }
+        self.environment.as_ref().ok_or(Error::JvmtiSessionNotOpen)
     }
 
     /// Disposes without consuming the session. Failed disposal retains exactly
@@ -85,6 +193,9 @@ impl<'connection> JvmtiSession<'connection> {
     pub fn close(&mut self) -> Result<()> {
         if self.admission.is_none() {
             return Ok(());
+        }
+        if let Some(environment) = &self.environment {
+            environment.stop_callbacks()?;
         }
         self.closing = true;
         if self.environment.is_some() {
@@ -123,7 +234,8 @@ pub(crate) unsafe fn retry_pending(vm: NonNull<sys::JavaVM>, report: bool) -> Re
         return Ok(());
     };
     for pending in &mut cleanup.pending {
-        if pending.environment.is_some() {
+        if let Some(environment) = &pending.environment {
+            environment.stop_callbacks()?;
             let result = unsafe { scope::with_env(vm, |_| dispose(&mut pending.environment)) };
             if let Err(error) = result {
                 if report {
@@ -147,6 +259,14 @@ pub(crate) unsafe fn retry_pending(vm: NonNull<sys::JavaVM>, report: bool) -> Re
 }
 
 impl Environment {
+    fn new(pointer: NonNull<raw::jvmtiEnv>) -> Self {
+        Self {
+            pointer,
+            can_retransform: false,
+            hook_enabled: false,
+        }
+    }
+
     unsafe fn open(vm: NonNull<sys::JavaVM>) -> Result<Self> {
         let mut pointer = std::ptr::null_mut();
         let code = unsafe {
@@ -161,23 +281,65 @@ impl Environment {
         if table.is_null() || !table.is_aligned() {
             return Err(Error::InvalidJvmtiEnvironment);
         }
-        Ok(Self(NonNull::new(pointer).unwrap()))
+        Ok(Self::new(NonNull::new(pointer).unwrap()))
+    }
+
+    fn table(&self) -> &raw::jvmtiInterface_1_ {
+        unsafe { &*self.pointer.as_ref().functions }
     }
 
     fn add_capabilities(&self, capabilities: &JvmtiCapabilities) -> Result<()> {
-        let function = unsafe { (*self.0.as_ref().functions).AddCapabilities }
+        let function = self
+            .table()
+            .AddCapabilities
             .ok_or(Error::InvalidJvmtiEnvironment)?;
         check("AddCapabilities", unsafe {
-            function(self.0.as_ptr(), capabilities)
+            function(self.pointer.as_ptr(), capabilities)
         })
+    }
+
+    fn set_hook_mode(&self, mode: raw::jvmtiEventMode) -> Result<()> {
+        let function = self
+            .table()
+            .SetEventNotificationMode
+            .ok_or(Error::InvalidJvmtiEnvironment)?;
+        check("SetEventNotificationMode", unsafe {
+            function(
+                self.pointer.as_ptr(),
+                mode,
+                raw::JVMTI_EVENT_CLASS_FILE_LOAD_HOOK,
+                std::ptr::null_mut(),
+            )
+        })
+    }
+
+    fn stop_callbacks(&self) -> Result<()> {
+        class_file_load::reject_reentrant_call()?;
+        if self.hook_enabled {
+            class_file_load::stop(self.pointer);
+        }
+        Ok(())
+    }
+
+    fn disable_hook(&mut self) -> Result<()> {
+        if self.hook_enabled {
+            self.set_hook_mode(raw::JVMTI_DISABLE)?;
+            self.hook_enabled = false;
+        }
+        Ok(())
     }
 }
 
 fn dispose(environment: &mut Option<Environment>) -> Result<()> {
     if let Some(owned) = environment {
-        let function = unsafe { (*owned.0.as_ref().functions).DisposeEnvironment }
+        owned.disable_hook()?;
+        let function = owned
+            .table()
+            .DisposeEnvironment
             .ok_or(Error::InvalidJvmtiEnvironment)?;
-        check("DisposeEnvironment", unsafe { function(owned.0.as_ptr()) })?;
+        check("DisposeEnvironment", unsafe {
+            function(owned.pointer.as_ptr())
+        })?;
         *environment = None;
     }
     Ok(())
@@ -194,9 +356,14 @@ fn check(operation: &'static str, code: raw::jvmtiError) -> Result<()> {
     }
 }
 
+fn class_count(len: usize) -> Result<i32> {
+    i32::try_from(len).map_err(|_| Error::TooManyClasses)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jvmti_bindings::jni as jvmti_jni;
     use std::cell::Cell;
 
     thread_local! {
@@ -207,6 +374,13 @@ mod tests {
         static ATTACHED: Cell<bool> = const { Cell::new(false) };
         static DETACH_FAIL: Cell<bool> = const { Cell::new(false) };
         static PENDING_EXCEPTION: Cell<bool> = const { Cell::new(false) };
+        pub(super) static INSTALLED_HOOK: Cell<raw::jvmtiEventClassFileLoadHook> = const { Cell::new(None) };
+        static ENABLE_RESULT: Cell<raw::jvmtiError> = const { Cell::new(raw::JVMTI_ERROR_NONE) };
+        static DISPATCH_ON_ENABLE: Cell<bool> = const { Cell::new(false) };
+        pub(super) static DISABLE_RESULT: Cell<raw::jvmtiError> = const { Cell::new(raw::JVMTI_ERROR_NONE) };
+        pub(super) static DISABLE_CALLS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static ALLOCATE_CALLS: Cell<usize> = const { Cell::new(0) };
+        static RETRANSFORM_COUNT: Cell<i32> = const { Cell::new(-1) };
     }
 
     unsafe extern "system" fn scope_get(
@@ -269,7 +443,113 @@ mod tests {
         raw::JVMTI_ERROR_NONE
     }
 
-    fn session_fixture(test: impl FnOnce(&crate::Connection, NonNull<raw::jvmtiEnv>)) {
+    unsafe extern "system" fn set_callbacks(
+        _: *mut raw::jvmtiEnv,
+        callbacks: *const raw::jvmtiEventCallbacks,
+        size: i32,
+    ) -> raw::jvmtiError {
+        if size != size_of::<raw::jvmtiEventCallbacks>() as i32 || callbacks.is_null() {
+            return raw::jvmtiError::ILLEGAL_ARGUMENT;
+        }
+        INSTALLED_HOOK.set(unsafe { (*callbacks).ClassFileLoadHook });
+        raw::JVMTI_ERROR_NONE
+    }
+
+    // Stable Rust can declare C variadics but cannot define them. Windows x64
+    // passes these four pointer/integer arguments identically for both signatures.
+    std::arch::global_asm!(
+        ".text",
+        ".globl jvm_link_test_set_event_mode",
+        "jvm_link_test_set_event_mode:",
+        "jmp {handler}",
+        handler = sym set_event_mode,
+    );
+
+    unsafe extern "C" {
+        #[allow(
+            improper_ctypes,
+            reason = "The JVMTI environment is an opaque pointer at this boundary."
+        )]
+        fn jvm_link_test_set_event_mode(
+            env: *mut raw::jvmtiEnv,
+            mode: raw::jvmtiEventMode,
+            event: raw::jvmtiEvent,
+            thread: jvmti_jni::jthread,
+            ...
+        ) -> raw::jvmtiError;
+    }
+
+    extern "C" fn set_event_mode(
+        env: *mut raw::jvmtiEnv,
+        mode: raw::jvmtiEventMode,
+        event: raw::jvmtiEvent,
+        thread: jvmti_jni::jthread,
+    ) -> raw::jvmtiError {
+        if event != raw::JVMTI_EVENT_CLASS_FILE_LOAD_HOOK || !thread.is_null() {
+            return raw::jvmtiError::ILLEGAL_ARGUMENT;
+        }
+        if mode == raw::JVMTI_DISABLE {
+            DISABLE_CALLS.set(DISABLE_CALLS.get() + 1);
+            return DISABLE_RESULT.replace(raw::JVMTI_ERROR_NONE);
+        }
+        if mode != raw::JVMTI_ENABLE {
+            return raw::jvmtiError::ILLEGAL_ARGUMENT;
+        }
+        let Some(hook) = INSTALLED_HOOK.get() else {
+            return raw::jvmtiError::INTERNAL;
+        };
+        if DISPATCH_ON_ENABLE.get() && !dispatch(hook, env as usize) {
+            return raw::jvmtiError::ILLEGAL_ARGUMENT;
+        }
+        ENABLE_RESULT.replace(raw::JVMTI_ERROR_NONE)
+    }
+
+    pub(super) fn dispatch(hook: raw::JvmtiClassFileLoadHookFn, key: usize) -> bool {
+        use std::ptr::null_mut;
+        let mut length = 0;
+        let mut replacement = null_mut();
+        unsafe {
+            hook(
+                key as *mut _,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                c"Target".as_ptr(),
+                null_mut(),
+                1,
+                [42].as_ptr(),
+                &mut length,
+                &mut replacement,
+            );
+        }
+        length == 0 && replacement.is_null()
+    }
+
+    unsafe extern "system" fn allocate(
+        _: *mut raw::jvmtiEnv,
+        _: i64,
+        _: *mut *mut u8,
+    ) -> raw::jvmtiError {
+        ALLOCATE_CALLS.set(ALLOCATE_CALLS.get() + 1);
+        raw::jvmtiError::OUT_OF_MEMORY
+    }
+
+    unsafe extern "system" fn retransform(
+        _: *mut raw::jvmtiEnv,
+        count: i32,
+        classes: *const jvmti_jni::jclass,
+    ) -> raw::jvmtiError {
+        RETRANSFORM_COUNT.set(count);
+        if count == 0 {
+            raw::JVMTI_ERROR_NONE
+        } else if count == 1 && !classes.is_null() && unsafe { (*classes).is_null() } {
+            raw::jvmtiError::INVALID_CLASS
+        } else {
+            raw::jvmtiError::ILLEGAL_ARGUMENT
+        }
+    }
+
+    pub(super) fn session_fixture(test: impl FnOnce(&crate::Connection, NonNull<raw::jvmtiEnv>)) {
         use std::ffi::c_void;
         let mut jni_table = [std::ptr::null::<c_void>(); 234];
         jni_table[15] = exception_occurred as *const c_void;
@@ -281,6 +561,10 @@ mod tests {
         let mut functions: raw::jvmtiInterface_1_ = unsafe { std::mem::zeroed() };
         functions.DisposeEnvironment = Some(failing_dispose);
         functions.AddCapabilities = Some(add);
+        functions.SetEventCallbacks = Some(set_callbacks);
+        functions.SetEventNotificationMode = Some(jvm_link_test_set_event_mode);
+        functions.Allocate = Some(allocate);
+        functions.RetransformClasses = Some(retransform);
         let mut env = raw::jvmtiEnv {
             functions: &functions,
         };
@@ -290,6 +574,13 @@ mod tests {
         DETACH_FAIL.set(false);
         PENDING_EXCEPTION.set(false);
         DISPOSE_CALLS.set(0);
+        INSTALLED_HOOK.set(None);
+        ENABLE_RESULT.set(raw::JVMTI_ERROR_NONE);
+        DISPATCH_ON_ENABLE.set(false);
+        DISABLE_RESULT.set(raw::JVMTI_ERROR_NONE);
+        DISABLE_CALLS.set(0);
+        ALLOCATE_CALLS.set(0);
+        RETRANSFORM_COUNT.set(-1);
         let mut vm_table = [std::ptr::null::<c_void>(); 8];
         vm_table[5] = detach as *const c_void;
         vm_table[6] = scope_get as *const c_void;
@@ -304,6 +595,136 @@ mod tests {
     }
 
     #[test]
+    fn hook_is_visible_during_enable_and_removed_if_activation_fails() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        session_fixture(|connection, pointer| {
+            let mut session = connection.jvmti_session().unwrap();
+            assert!(matches!(
+                session.enable_class_file_load_hook(|_| None),
+                Err(Error::JvmtiSessionNotOpen)
+            ));
+            assert!(matches!(
+                session.disable_class_file_load_hook(),
+                Err(Error::JvmtiSessionNotOpen)
+            ));
+            session.open(&JvmtiCapabilities::default()).unwrap();
+            assert!(matches!(
+                session.enable_class_file_load_hook(|_| None),
+                Err(Error::JvmtiRetransformCapabilityRequired)
+            ));
+            let mut caps = JvmtiCapabilities::default();
+            caps.set_can_retransform_classes(true);
+            session.open(&caps).unwrap();
+
+            DISPATCH_ON_ENABLE.set(true);
+            ENABLE_RESULT.set(raw::jvmtiError::INTERNAL);
+            let capture = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&capture);
+            assert!(matches!(
+                session.enable_class_file_load_hook(move |_| {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    None
+                }),
+                Err(Error::Jvmti {
+                    operation: "SetEventNotificationMode",
+                    code: 113
+                })
+            ));
+            assert_eq!(Arc::strong_count(&capture), 1);
+            assert!(dispatch(
+                INSTALLED_HOOK.get().unwrap(),
+                pointer.as_ptr() as usize
+            ));
+            assert_eq!(capture.load(Ordering::Relaxed), 1);
+
+            let observed = Arc::clone(&capture);
+            session
+                .enable_class_file_load_hook(move |_| {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    None
+                })
+                .unwrap();
+            assert_eq!(capture.load(Ordering::Relaxed), 2);
+            assert!(matches!(
+                session.enable_class_file_load_hook(|_| None),
+                Err(Error::ClassFileLoadHookAlreadyEnabled)
+            ));
+            session.disable_class_file_load_hook().unwrap();
+            DISPOSE_CALLS.set(1);
+            session.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn retrying_disabled_hook_finishes_detachment_without_disabling_again() {
+        session_fixture(|connection, _| {
+            let mut session = connection.jvmti_session().unwrap();
+            let mut caps = JvmtiCapabilities::default();
+            caps.set_can_retransform_classes(true);
+            session.open(&caps).unwrap();
+            session.enable_class_file_load_hook(|_| None).unwrap();
+            assert!(!ATTACHED.get());
+
+            DETACH_FAIL.set(true);
+            assert!(matches!(
+                session.disable_class_file_load_hook(),
+                Err(Error::Cleanup { .. })
+            ));
+            assert_eq!(DISABLE_CALLS.get(), 1);
+            assert!(ATTACHED.get());
+            assert!(matches!(
+                session.disable_class_file_load_hook(),
+                Err(Error::Cleanup { .. })
+            ));
+
+            DETACH_FAIL.set(false);
+            session.disable_class_file_load_hook().unwrap();
+            assert!(!ATTACHED.get());
+            assert_eq!(DISABLE_CALLS.get(), 1);
+            DISPOSE_CALLS.set(1);
+            session.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn retransformation_forwards_class_handles_and_native_errors() {
+        session_fixture(|connection, _| {
+            let mut session = connection.jvmti_session().unwrap();
+            assert!(matches!(
+                session.retransform_classes(&[]),
+                Err(Error::JvmtiSessionNotOpen)
+            ));
+            let mut caps = JvmtiCapabilities::default();
+            caps.set_can_retransform_classes(true);
+            session.open(&caps).unwrap();
+            session.retransform_classes(&[]).unwrap();
+            assert_eq!(RETRANSFORM_COUNT.get(), 0);
+            assert!(matches!(
+                session.retransform_classes(&[&JClass::null()]),
+                Err(Error::Jvmti {
+                    operation: "RetransformClasses",
+                    code: 21
+                })
+            ));
+            assert_eq!(RETRANSFORM_COUNT.get(), 1);
+            DISPOSE_CALLS.set(1);
+            session.close().unwrap();
+        });
+
+        // Exercise the conversion directly. A slice over the limit would need
+        // more than 16 GiB of valid references on this target.
+        assert_eq!(class_count(i32::MAX as usize).unwrap(), i32::MAX);
+        assert!(matches!(
+            class_count(i32::MAX as usize + 1),
+            Err(Error::TooManyClasses)
+        ));
+    }
+
+    #[test]
     fn public_session_retries_disposal_and_keeps_connection_busy() {
         session_fixture(|connection, pointer| {
             let mut session = connection.jvmti_session().unwrap();
@@ -315,7 +736,7 @@ mod tests {
                     ..
                 })
             ));
-            assert_eq!(session.environment.as_ref().unwrap().0, pointer);
+            assert_eq!(session.environment.as_ref().unwrap().pointer, pointer);
             assert!(matches!(
                 session.open(&JvmtiCapabilities::default()),
                 Err(Error::Closing)
@@ -561,7 +982,7 @@ mod tests {
         table.AddCapabilities = Some(unavailable);
         let mut env = raw::jvmtiEnv { functions: &table };
         let pointer = NonNull::from(&mut env);
-        let mut owned = Some(Environment(pointer));
+        let mut owned = Some(Environment::new(pointer));
         let mut caps = JvmtiCapabilities::default();
         caps.set_can_tag_objects(true);
         assert!(matches!(
@@ -571,7 +992,7 @@ mod tests {
                 code: 98
             })
         ));
-        assert_eq!(owned.as_ref().unwrap().0, pointer);
+        assert_eq!(owned.as_ref().unwrap().pointer, pointer);
         DISPOSE_CALLS.set(0);
         assert!(matches!(
             dispose(&mut owned),
@@ -580,7 +1001,7 @@ mod tests {
                 code: 113
             })
         ));
-        assert_eq!(owned.as_ref().unwrap().0, pointer);
+        assert_eq!(owned.as_ref().unwrap().pointer, pointer);
         assert_eq!(LAST_ENV.get(), pointer.as_ptr() as usize);
         dispose(&mut owned).unwrap();
         dispose(&mut owned).unwrap();

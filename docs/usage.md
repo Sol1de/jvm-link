@@ -148,8 +148,8 @@ When cleanup fails, retain the connection and coordinate retries:
   cleanup retry. After observing the error, call close again to finish the
   state transition. Simultaneous cleanup errors retain the earlier cause.
 
-`Drop` only attempts owner-thread cleanup. It does not wait for remote work,
-panic or perform diagnostic I/O, and it does not consume unreported errors.
+`Drop` only attempts owner-thread cleanup and does not consume unreported
+errors. With JVMTI, owner-thread cleanup can wait for in-flight class file hooks.
 Pending ownership and errors survive connection destruction and can be retried
 on the same owner thread through a later connection to that VM. Once the owner
 thread exits, remote cleanup cannot repair its attachment. A residual leak is
@@ -161,8 +161,8 @@ registry. Release them separately while the JVM is alive.
 ## Optional JVMTI sessions
 
 Enable the `jvmti` Cargo feature to use `JvmtiSession` and `JvmtiCapabilities`.
-The default build uses JNI only. Sessions request JVMTI 21; they expose no raw
-handle, callbacks or event notifications.
+The default build uses JNI only. Sessions request JVMTI 21 and expose no raw
+handle. Events are off by default.
 
 Reserve a session with `connection.jvmti_session()`. Keep it in the caller and
 pass it by mutable reference so cleanup errors leave a handle available to retry:
@@ -202,3 +202,45 @@ JVMTI call failures return `Jvmti { operation, code }`, preserving unknown
 numeric codes. Malformed pointers or missing required function slots return
 `InvalidJvmtiEnvironment`; GetEnv failures retain their JNI cause as `Operation`.
 These variants exist only with the feature enabled.
+
+### Class file hooks and retransformation
+
+Set `can_retransform_classes` in the capabilities passed to `open` before
+enabling a hook. With the capability granted, call
+`enable_class_file_load_hook` with a `Send + Sync + 'static` closure.
+Its `ClassFileLoad` input contains the optional JVM internal name in modified
+UTF-8, the bytes at this point in the transformation chain, and a flag that
+distinguishes an existing class from an initial load. Input borrows last for the
+invocation. The hook is JVM-wide for this session and may run concurrently on
+JVM threads. Filter events before transforming them.
+
+Return `None` to pass through the input or `Some(Vec<u8>)` to supply replacement
+bytes via JVMTI allocation. The input also passes through when a callback panic
+unwinds, the output length is zero or exceeds `jint::MAX`, or JVMTI allocation
+fails. The Rust panic hook may still emit diagnostics. Nested hook dispatch on
+the same thread is skipped, and JVMTI session operations in a callback return
+`JvmtiCallFromClassFileLoadHook`. Keep hooks independent of Java calls and work
+that waits for the session owner or JVM progress.
+
+`retransform_classes(&[&class])` accepts JNI local classes or dereferenced
+`Global<JClass>` references. It is synchronous and also works without an enabled
+hook. The JVM validates the resulting class files and reports malformed bytes,
+unmodifiable classes, or unsupported structural changes as `Jvmti` errors.
+To remove this hook's modifications, disable it and retransform the classes
+again. Other JVMTI environments can still contribute transformations.
+
+Hook and retransformation calls on a reserved, unopened session return
+`JvmtiSessionNotOpen`. Enabling without an explicit successful capability
+request returns `JvmtiRetransformCapabilityRequired`. Enabling again before a
+successful disable returns `ClassFileLoadHookAlreadyEnabled`. A class count
+above `jint::MAX` returns `TooManyClasses`.
+
+Disable and close stop new Rust hook invocations and wait for admitted calls,
+then disable the JVM event. Close disposes the environment only after the event
+is disabled. A failed notification disable leaves the Rust hook inactive and the
+same environment available for retry. If only detachment fails, retrying disable
+finishes detachment without calling JVMTI again. Failed event activation removes
+and drains the Rust hook. If activation succeeds before attachment cleanup fails,
+the hook remains active. Retry disable or close on the owner thread.
+If hosting this code in an unloadable native module, keep it loaded
+until the host can guarantee no JVM dispatch is still executing the trampoline.
