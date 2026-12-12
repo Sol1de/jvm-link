@@ -20,12 +20,52 @@ struct State {
     active: usize,
 }
 
-/// A borrowed Java 21 JVM. Call `close` explicitly before owner threads exit.
+/// Supported Java runtime feature releases admitted by this crate.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum JavaRuntime {
+    Java8,
+    Java17,
+    Java21,
+}
+
+impl JavaRuntime {
+    fn admit(version: u16) -> Result<Self> {
+        match version {
+            8 => Ok(Self::Java8),
+            17 => Ok(Self::Java17),
+            21 => Ok(Self::Java21),
+            detected => Err(Error::UnsupportedJavaVersion { detected }),
+        }
+    }
+
+    #[cfg(feature = "jvmti")]
+    pub(crate) const fn jvmti_version(self) -> sys::jint {
+        use jvmti_bindings::sys::jvmti as raw;
+        match self {
+            Self::Java8 => raw::JVMTI_VERSION_1_2,
+            Self::Java17 => raw::version_for_feature(17),
+            Self::Java21 => raw::JVMTI_VERSION_21,
+        }
+    }
+
+    #[cfg(feature = "jvmti")]
+    pub(crate) const fn jvmti_event_callbacks_size(self) -> sys::jint {
+        let feature = match self {
+            Self::Java8 => 8,
+            Self::Java17 => 17,
+            Self::Java21 => 21,
+        };
+        jvmti_bindings::sys::jvmti::event_callbacks_size_for_feature(feature)
+    }
+}
+
+/// A borrowed JVM (Java 8, 17, or 21). Call `close` explicitly before owner threads exit.
 #[derive(Debug)]
 pub struct Connection {
     vm: NonNull<sys::JavaVM>,
     state: Mutex<State>,
-    _compatibility: Option<(u16, jni::JNIVersion)>,
+    #[cfg_attr(not(feature = "jvmti"), allow(dead_code))]
+    compatibility: Option<(JavaRuntime, jni::JNIVersion)>,
 }
 
 // The host VM is shared; thread-local environments never enter this object.
@@ -33,7 +73,7 @@ unsafe impl Send for Connection {}
 unsafe impl Sync for Connection {}
 
 impl Connection {
-    /// Discovers the existing host VM and admits only Java 21 with JNI 1.8 or newer.
+    /// Discovers the existing host VM and admits Java 8, 17, or 21 with JNI 1.8 or newer.
     /// No JVM is created or destroyed, and no permanent attachment is retained.
     ///
     /// # Safety
@@ -52,11 +92,11 @@ impl Connection {
 
     pub(crate) fn complete_validation(
         mut self,
-        validation: Result<(u16, jni::JNIVersion)>,
+        validation: Result<(JavaRuntime, jni::JNIVersion)>,
     ) -> Result<Self> {
         match validation {
             Ok(compatibility) => {
-                self._compatibility = Some(compatibility);
+                self.compatibility = Some(compatibility);
                 Ok(self)
             }
             Err(source) => {
@@ -73,11 +113,11 @@ impl Connection {
         }
     }
 
-    fn new(vm: NonNull<sys::JavaVM>) -> Self {
+    pub(crate) fn new(vm: NonNull<sys::JavaVM>) -> Self {
         Self {
             vm,
             state: Mutex::default(),
-            _compatibility: None,
+            compatibility: None,
         }
     }
 
@@ -86,7 +126,21 @@ impl Connection {
     /// alive through all scopes, pending cleanup and exported globals/errors.
     #[cfg(test)]
     pub(crate) unsafe fn from_vm(vm: NonNull<sys::JavaVM>) -> Self {
-        Self::new(vm)
+        unsafe { Self::from_vm_with_runtime(vm, JavaRuntime::Java21) }
+    }
+
+    /// # Safety
+    /// Same requirements as `from_vm`, with an explicit Java runtime selection.
+    #[cfg(test)]
+    pub(crate) unsafe fn from_vm_with_runtime(
+        vm: NonNull<sys::JavaVM>,
+        runtime: JavaRuntime,
+    ) -> Self {
+        Self {
+            vm,
+            state: Mutex::default(),
+            compatibility: Some((runtime, jni::JNIVersion::V1_8)),
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -117,7 +171,12 @@ impl Connection {
     /// The reservation keeps `close` busy until the session closes or is dropped.
     #[cfg(feature = "jvmti")]
     pub fn jvmti_session(&self) -> Result<crate::JvmtiSession<'_>> {
-        Ok(crate::JvmtiSession::new(self.vm, self.admit()?))
+        let admission = self.admit()?;
+        let runtime = self
+            .compatibility
+            .expect("open connection must hold validated compatibility")
+            .0;
+        Ok(crate::JvmtiSession::new(self.vm, runtime, admission))
     }
 
     /// Closes without waiting for active scopes. Retry on `Busy` or cleanup errors.
@@ -183,7 +242,7 @@ impl Drop for Connection {
     }
 }
 
-fn validate_java(env: &mut Env<'_>) -> Result<(u16, jni::JNIVersion)> {
+fn validate_java(env: &mut Env<'_>) -> Result<(JavaRuntime, jni::JNIVersion)> {
     let interface = env.version().map_err(Error::Operation)?;
     if interface < jni::JNIVersion::V1_8 {
         return Err(Error::Operation(jni::errors::Error::JniCall(
@@ -209,7 +268,7 @@ fn validate_java(env: &mut Env<'_>) -> Result<(u16, jni::JNIVersion)> {
     Ok((version, interface))
 }
 
-fn admit_version(value: &str) -> Result<u16> {
+fn admit_version(value: &str) -> Result<JavaRuntime> {
     let value = if value == "1.8" { "8" } else { value };
     let version = if !value.starts_with('0')
         && !value.is_empty()
@@ -220,10 +279,7 @@ fn admit_version(value: &str) -> Result<u16> {
         None
     }
     .ok_or(Error::JavaVersionUndetermined)?;
-    if version != 21 {
-        return Err(Error::UnsupportedJavaVersion { detected: version });
-    }
-    Ok(version)
+    JavaRuntime::admit(version)
 }
 
 #[cfg(test)]
@@ -232,14 +288,19 @@ mod tests {
     use std::sync::Barrier;
 
     #[test]
-    fn admits_only_known_java_21_and_distinguishes_unknown_values() {
-        assert_eq!(admit_version("21").unwrap(), 21);
-        for (value, detected) in [("1.8", 8), ("17", 17), ("22", 22)] {
+    fn admits_supported_java_versions_and_distinguishes_unknown_values() {
+        assert_eq!(admit_version("1.8").unwrap(), JavaRuntime::Java8);
+        assert_eq!(admit_version("8").unwrap(), JavaRuntime::Java8);
+        assert_eq!(admit_version("17").unwrap(), JavaRuntime::Java17);
+        assert_eq!(admit_version("21").unwrap(), JavaRuntime::Java21);
+        for (value, detected) in [("7", 7), ("11", 11), ("22", 22)] {
             assert!(
                 matches!(admit_version(value), Err(Error::UnsupportedJavaVersion { detected: actual }) if actual == detected)
             );
         }
-        for value in ["", "unknown", "21.0.1", "+21", "0", "65536", "1.21", "021"] {
+        for value in [
+            "", "unknown", "21.0.1", "1.8.0", "1.7", "+21", "0", "65536", "1.21", "021",
+        ] {
             assert!(matches!(
                 admit_version(value),
                 Err(Error::JavaVersionUndetermined)
@@ -263,7 +324,7 @@ mod tests {
 
     #[test]
     fn failed_validation_without_cleanup_returns_original_error() {
-        let connection = unsafe { Connection::from_vm(NonNull::dangling()) };
+        let connection = Connection::new(NonNull::dangling());
         assert!(matches!(
             connection.complete_validation(Err(Error::JavaVersionUndetermined)),
             Err(Error::JavaVersionUndetermined)

@@ -1,6 +1,6 @@
 # Documentation
 
-jvm-link borrows an existing in-process Java 21 JVM on Windows x64. The host
+jvm-link borrows an existing in-process JVM (Java 8, 17, or 21) on Windows x64. The host
 owns the JVM; the library manages scoped access and cleanup of its own resources.
 
 | You want to… | Read |
@@ -16,6 +16,6 @@ signatures, error types, safety requirements and compile-checked examples.
 These guides explain how the pieces work together. Update both when behavior
 changes.
 
-Java 8 and 17 are not supported. Supporting another runtime requires a
+Java 8, 17 and 21 are supported. Supporting another runtime requires a
 compatibility review and dedicated real-JVM tests. Application clients,
 injectors, mappings and overlays are outside this library.

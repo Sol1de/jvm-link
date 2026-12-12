@@ -1,9 +1,9 @@
 # Project overview
 
 jvm-link is an independent Rust library for borrowing an existing in-process JVM
-on Windows x64. Java 21 is the initial target; Java 8 and 17 are future targets.
+on Windows x64. Java 8, 17 and 21 are supported.
 The package, `jvm-link`, provides an
-opaque public Connection, Java 21 admission, Windows discovery, attachment scopes
+opaque public Connection, Java version admission, Windows discovery, attachment scopes
 and retryable shutdown.
 See [README.md](README.md).
 
@@ -24,7 +24,7 @@ cargo clippy --all-targets --locked -- -D warnings
 ```
 
 These commands check the library without starting a JVM. CI also runs release
-checks, documentation, packaging and the Java 21 host with and without JVMTI.
+checks, documentation, packaging and the Java 8, 17 and 21 hosts with and without JVMTI.
 
 # Code style and architecture
 
@@ -34,8 +34,8 @@ checks, documentation, packaging and the Java 21 host with and without JVMTI.
 - Centralize Java/JNI compatibility decisions internally. Keep connection,
   ownership and scope logic shared across supported Java versions.
 - Distinguish Java runtime, JNI interface and Rust binding versions. Do not
-  assume `GetVersion` identifies Java or silently assume Java 21 on detection failure.
-- Initially admit only Java 21. Add another supported version only with a
+  assume `GetVersion` identifies Java or silently assume a supported version on detection failure.
+- Admit only Java 8, 17 and 21. Add another supported version only with a
   compatibility review and dedicated real-JVM tests.
 - Keep `Connection` opaque with inherent methods and preserve its compile-time
   lifetime/thread checks.
@@ -50,7 +50,7 @@ checks, documentation, packaging and the Java 21 host with and without JVMTI.
   transferring either to another thread through the safe API.
 - A compiling signature is not proof of runtime cleanup or JVM ownership behavior.
   Report real-JVM checks separately from compile-time checks.
-- Runtime integration tests must use dedicated technical Java 21 hosts, with
+- Runtime integration tests must use dedicated technical Java 8, 17 and 21 hosts, with
   `-Xcheck:jni`. No application client, injector or demo host belongs in this crate.
 
 # Safety and lifecycle invariants

@@ -1,5 +1,5 @@
 use super::{Environment, check, raw};
-use crate::{Error, Result};
+use crate::{Error, Result, connection::JavaRuntime};
 use jvmti_bindings::jni as sys;
 use std::{
     cell::Cell,
@@ -43,20 +43,21 @@ pub(super) fn reject_reentrant_call() -> Result<()> {
     }
 }
 
-pub(super) fn install(environment: &Environment) -> Result<raw::JvmtiAllocateFn> {
+pub(super) fn install(
+    environment: &Environment,
+    runtime: JavaRuntime,
+) -> Result<raw::JvmtiAllocateFn> {
     let table = environment.table();
-    let allocate = table.Allocate.ok_or(Error::InvalidJvmtiEnvironment)?;
-    let set = table
-        .SetEventCallbacks
+    let allocate = unsafe { std::ptr::addr_of!((*table).Allocate).read() }
+        .ok_or(Error::InvalidJvmtiEnvironment)?;
+    let set = unsafe { std::ptr::addr_of!((*table).SetEventCallbacks).read() }
         .ok_or(Error::InvalidJvmtiEnvironment)?;
     let mut callbacks: raw::jvmtiEventCallbacks = unsafe { std::mem::zeroed() };
     callbacks.ClassFileLoadHook = Some(trampoline);
+    let callbacks_size = runtime.jvmti_event_callbacks_size();
+    debug_assert!(callbacks_size > 0 && (callbacks_size as usize) <= size_of_val(&callbacks));
     check("SetEventCallbacks", unsafe {
-        set(
-            environment.pointer.as_ptr(),
-            &callbacks,
-            size_of_val(&callbacks) as i32,
-        )
+        set(environment.pointer.as_ptr(), &callbacks, callbacks_size)
     })?;
     Ok(allocate)
 }

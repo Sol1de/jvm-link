@@ -1,5 +1,9 @@
 //! JVMTI ownership, independent of JNI reference management.
-use crate::{Error, Result, connection::Admission, scope};
+use crate::{
+    Error, Result,
+    connection::{Admission, JavaRuntime},
+    scope,
+};
 use jni::{objects::JClass, sys};
 use jvmti_bindings::sys::jvmti as raw;
 use std::ptr::NonNull;
@@ -7,7 +11,7 @@ use std::ptr::NonNull;
 mod class_file_load;
 pub use class_file_load::ClassFileLoad;
 
-/// Explicit capability bits. Availability is determined by the Java 21 host.
+/// Explicit capability bits. Availability is determined by the host JVM.
 pub use raw::jvmtiCapabilities as JvmtiCapabilities;
 
 /// An optional, current-thread session borrowing a connection.
@@ -42,6 +46,7 @@ pub use raw::jvmtiCapabilities as JvmtiCapabilities;
 /// ```
 pub struct JvmtiSession<'connection> {
     vm: NonNull<sys::JavaVM>,
+    runtime: JavaRuntime,
     admission: Option<Admission<'connection>>,
     environment: Option<Environment>,
     closing: bool,
@@ -54,18 +59,25 @@ struct Environment {
 }
 
 impl<'connection> JvmtiSession<'connection> {
-    pub(crate) fn new(vm: NonNull<sys::JavaVM>, admission: Admission<'connection>) -> Self {
+    pub(crate) fn new(
+        vm: NonNull<sys::JavaVM>,
+        runtime: JavaRuntime,
+        admission: Admission<'connection>,
+    ) -> Self {
         Self {
             vm,
+            runtime,
             admission: Some(admission),
             environment: None,
             closing: false,
         }
     }
 
-    /// Opens JVMTI 21 and requests exactly these capabilities. Use `Default` for
-    /// none. Further calls add capabilities to the same environment, never replace
-    /// it. On any error, ownership remains here; retry or explicitly close.
+    /// Opens a JVMTI environment matching the admitted Java runtime (JVMTI 1.2 on
+    /// Java 8, JVMTI 17 on Java 17, JVMTI 21 on Java 21) and requests exactly
+    /// these capabilities. Use `Default` for none. Further calls add capabilities
+    /// to the same environment, never replace it. On any error, ownership remains
+    /// here; retry or explicitly close.
     pub fn open(&mut self, capabilities: &JvmtiCapabilities) -> Result<()> {
         class_file_load::reject_reentrant_call()?;
         if self.admission.is_none() {
@@ -75,10 +87,11 @@ impl<'connection> JvmtiSession<'connection> {
             return Err(Error::Closing);
         }
         let vm = self.vm;
+        let runtime = self.runtime;
         unsafe {
             scope::with_env(vm, |_| {
                 if self.environment.is_none() {
-                    self.environment = Some(Environment::open(vm)?);
+                    self.environment = Some(Environment::open(vm, runtime)?);
                 }
                 let environment = self.environment.as_mut().unwrap();
                 environment.add_capabilities(capabilities)?;
@@ -125,10 +138,11 @@ impl<'connection> JvmtiSession<'connection> {
             return Err(Error::JvmtiRetransformCapabilityRequired);
         }
         let vm = self.vm;
+        let runtime = self.runtime;
         let environment = self.environment.as_mut().unwrap();
         unsafe {
             scope::with_env(vm, |_| {
-                let allocate = class_file_load::install(environment)?;
+                let allocate = class_file_load::install(environment, runtime)?;
                 class_file_load::start(environment.pointer, allocate, callback);
                 if let Err(error) = environment.set_hook_mode(raw::JVMTI_ENABLE) {
                     class_file_load::stop(environment.pointer);
@@ -162,10 +176,9 @@ impl<'connection> JvmtiSession<'connection> {
     pub fn retransform_classes(&self, classes: &[&JClass<'_>]) -> Result<()> {
         let environment = self.open_environment()?;
         let count = class_count(classes.len())?;
-        let function = environment
-            .table()
-            .RetransformClasses
-            .ok_or(Error::InvalidJvmtiEnvironment)?;
+        let function =
+            unsafe { std::ptr::addr_of!((*environment.table()).RetransformClasses).read() }
+                .ok_or(Error::InvalidJvmtiEnvironment)?;
         let classes: Vec<_> = classes.iter().map(|class| class.as_raw().cast()).collect();
         unsafe {
             scope::with_env(self.vm, |_| {
@@ -267,10 +280,10 @@ impl Environment {
         }
     }
 
-    unsafe fn open(vm: NonNull<sys::JavaVM>) -> Result<Self> {
+    unsafe fn open(vm: NonNull<sys::JavaVM>, runtime: JavaRuntime) -> Result<Self> {
         let mut pointer = std::ptr::null_mut();
         let code = unsafe {
-            ((**vm.as_ptr()).v1_2.GetEnv)(vm.as_ptr(), &mut pointer, raw::JVMTI_VERSION_21)
+            ((**vm.as_ptr()).v1_2.GetEnv)(vm.as_ptr(), &mut pointer, runtime.jvmti_version())
         };
         jni::errors::jni_error_code_to_result(code).map_err(Error::Operation)?;
         let pointer = pointer.cast::<raw::jvmtiEnv>();
@@ -284,14 +297,15 @@ impl Environment {
         Ok(Self::new(NonNull::new(pointer).unwrap()))
     }
 
-    fn table(&self) -> &raw::jvmtiInterface_1_ {
-        unsafe { &*self.pointer.as_ref().functions }
+    // Java 8's JVMTI 1.2 table stops at slot 155, before JDK 11's tail slot 156;
+    // return a raw pointer so callers read only Java 8+ slots without forming
+    // a reference over the larger 156-slot binding struct.
+    fn table(&self) -> *const raw::jvmtiInterface_1_ {
+        unsafe { (*self.pointer.as_ptr()).functions }
     }
 
     fn add_capabilities(&self, capabilities: &JvmtiCapabilities) -> Result<()> {
-        let function = self
-            .table()
-            .AddCapabilities
+        let function = unsafe { std::ptr::addr_of!((*self.table()).AddCapabilities).read() }
             .ok_or(Error::InvalidJvmtiEnvironment)?;
         check("AddCapabilities", unsafe {
             function(self.pointer.as_ptr(), capabilities)
@@ -299,10 +313,9 @@ impl Environment {
     }
 
     fn set_hook_mode(&self, mode: raw::jvmtiEventMode) -> Result<()> {
-        let function = self
-            .table()
-            .SetEventNotificationMode
-            .ok_or(Error::InvalidJvmtiEnvironment)?;
+        let function =
+            unsafe { std::ptr::addr_of!((*self.table()).SetEventNotificationMode).read() }
+                .ok_or(Error::InvalidJvmtiEnvironment)?;
         check("SetEventNotificationMode", unsafe {
             function(
                 self.pointer.as_ptr(),
@@ -333,9 +346,7 @@ impl Environment {
 fn dispose(environment: &mut Option<Environment>) -> Result<()> {
     if let Some(owned) = environment {
         owned.disable_hook()?;
-        let function = owned
-            .table()
-            .DisposeEnvironment
+        let function = unsafe { std::ptr::addr_of!((*owned.table()).DisposeEnvironment).read() }
             .ok_or(Error::InvalidJvmtiEnvironment)?;
         check("DisposeEnvironment", unsafe {
             function(owned.pointer.as_ptr())
@@ -381,6 +392,9 @@ mod tests {
         pub(super) static DISABLE_CALLS: Cell<usize> = const { Cell::new(0) };
         pub(super) static ALLOCATE_CALLS: Cell<usize> = const { Cell::new(0) };
         static RETRANSFORM_COUNT: Cell<i32> = const { Cell::new(-1) };
+        static EXPECTED_JVMTI_VERSION: Cell<i32> = const { Cell::new(raw::JVMTI_VERSION_21) };
+        static EXPECTED_CALLBACKS_SIZE: Cell<i32> = const { Cell::new(size_of::<raw::jvmtiEventCallbacks>() as i32) };
+        static LAST_CALLBACKS_SIZE: Cell<i32> = const { Cell::new(0) };
     }
 
     unsafe extern "system" fn scope_get(
@@ -388,7 +402,8 @@ mod tests {
         out: *mut *mut std::ffi::c_void,
         version: i32,
     ) -> i32 {
-        if version == raw::JVMTI_VERSION_21 {
+        if (version & raw::JVMTI_VERSION_MASK_INTERFACE_TYPE) == raw::JVMTI_VERSION_INTERFACE_JVMTI
+        {
             return unsafe { get(vm, out, version) };
         }
         if !ATTACHED.get() {
@@ -448,7 +463,8 @@ mod tests {
         callbacks: *const raw::jvmtiEventCallbacks,
         size: i32,
     ) -> raw::jvmtiError {
-        if size != size_of::<raw::jvmtiEventCallbacks>() as i32 || callbacks.is_null() {
+        LAST_CALLBACKS_SIZE.set(size);
+        if size != EXPECTED_CALLBACKS_SIZE.get() || callbacks.is_null() {
             return raw::jvmtiError::ILLEGAL_ARGUMENT;
         }
         INSTALLED_HOOK.set(unsafe { (*callbacks).ClassFileLoadHook });
@@ -550,6 +566,13 @@ mod tests {
     }
 
     pub(super) fn session_fixture(test: impl FnOnce(&crate::Connection, NonNull<raw::jvmtiEnv>)) {
+        session_fixture_for(JavaRuntime::Java21, test);
+    }
+
+    fn session_fixture_for(
+        runtime: JavaRuntime,
+        test: impl FnOnce(&crate::Connection, NonNull<raw::jvmtiEnv>),
+    ) {
         use std::ffi::c_void;
         let mut jni_table = [std::ptr::null::<c_void>(); 234];
         jni_table[15] = exception_occurred as *const c_void;
@@ -565,8 +588,25 @@ mod tests {
         functions.SetEventNotificationMode = Some(jvm_link_test_set_event_mode);
         functions.Allocate = Some(allocate);
         functions.RetransformClasses = Some(retransform);
+        // Java 8's JVMTI 1.2 table stops at slot 155 (one slot shorter than jvmtiInterface_1_).
+        let mut java8_functions = [std::ptr::null::<c_void>(); 155];
+        assert_eq!(
+            size_of::<raw::jvmtiInterface_1_>(),
+            156 * size_of::<*const c_void>()
+        );
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&functions as *const raw::jvmtiInterface_1_).cast::<*const c_void>(),
+                java8_functions.as_mut_ptr(),
+                java8_functions.len(),
+            );
+        }
         let mut env = raw::jvmtiEnv {
-            functions: &functions,
+            functions: if runtime == JavaRuntime::Java8 {
+                java8_functions.as_ptr().cast()
+            } else {
+                &functions
+            },
         };
         GET_RESULT.set((0, (&mut env as *mut raw::jvmtiEnv).cast()));
         JNI_ENV.set((&mut jni_env as *mut sys::JNIEnv).cast());
@@ -581,13 +621,16 @@ mod tests {
         DISABLE_CALLS.set(0);
         ALLOCATE_CALLS.set(0);
         RETRANSFORM_COUNT.set(-1);
+        EXPECTED_JVMTI_VERSION.set(runtime.jvmti_version());
+        EXPECTED_CALLBACKS_SIZE.set(runtime.jvmti_event_callbacks_size());
+        LAST_CALLBACKS_SIZE.set(0);
         let mut vm_table = [std::ptr::null::<c_void>(); 8];
         vm_table[5] = detach as *const c_void;
         vm_table[6] = scope_get as *const c_void;
         vm_table[7] = attach as *const c_void;
         let mut vm = vm_table.as_ptr().cast::<sys::JNIInvokeInterface_>();
         let vm = NonNull::from(&mut vm);
-        let connection = unsafe { crate::Connection::from_vm(vm) };
+        let connection = unsafe { crate::Connection::from_vm_with_runtime(vm, runtime) };
         test(&connection, NonNull::from(&mut env));
         connection.close().unwrap();
         assert!(scope::cleanup_owners(vm).is_empty());
@@ -907,7 +950,7 @@ mod tests {
         output: *mut *mut std::ffi::c_void,
         version: i32,
     ) -> i32 {
-        assert_eq!(version, raw::JVMTI_VERSION_21);
+        assert_eq!(version, EXPECTED_JVMTI_VERSION.get());
         let (code, pointer) = GET_RESULT.get();
         unsafe {
             *output = pointer;
@@ -916,14 +959,44 @@ mod tests {
     }
 
     #[test]
+    fn jvmti_version_and_callbacks_size_match_admitted_java_runtimes() {
+        let cases = [
+            (JavaRuntime::Java8, raw::JVMTI_VERSION_1_2, 35 * 8),
+            (JavaRuntime::Java17, raw::version_for_feature(17), 37 * 8),
+            (JavaRuntime::Java21, raw::JVMTI_VERSION_21, 39 * 8),
+        ];
+        for (runtime, expected_version, expected_callbacks_size) in cases {
+            assert_eq!(runtime.jvmti_version(), expected_version);
+            assert_eq!(
+                runtime.jvmti_event_callbacks_size(),
+                expected_callbacks_size
+            );
+            session_fixture_for(runtime, |connection, _| {
+                let mut session = connection.jvmti_session().unwrap();
+                let mut caps = JvmtiCapabilities::default();
+                caps.set_can_retransform_classes(true);
+                session.open(&caps).unwrap();
+                session.enable_class_file_load_hook(|_| None).unwrap();
+                assert_eq!(LAST_CALLBACKS_SIZE.get(), expected_callbacks_size);
+                session.retransform_classes(&[]).unwrap();
+                assert_eq!(RETRANSFORM_COUNT.get(), 0);
+                session.disable_class_file_load_hook().unwrap();
+                DISPOSE_CALLS.set(1);
+                session.close().unwrap();
+            });
+        }
+    }
+
+    #[test]
     fn opening_checks_status_before_outputs_and_validates_pointers() {
+        EXPECTED_JVMTI_VERSION.set(raw::JVMTI_VERSION_21);
         let mut table = [std::ptr::null::<std::ffi::c_void>(); 8];
         table[6] = get as *const std::ffi::c_void;
         let mut vm = table.as_ptr().cast::<sys::JNIInvokeInterface_>();
         let vm = NonNull::from(&mut vm);
         GET_RESULT.set((sys::JNI_EVERSION, std::ptr::dangling_mut::<u8>().cast()));
         assert!(matches!(
-            unsafe { Environment::open(vm) },
+            unsafe { Environment::open(vm, JavaRuntime::Java21) },
             Err(Error::Operation(_))
         ));
         let mut env = raw::jvmtiEnv {
@@ -936,7 +1009,7 @@ mod tests {
         ] {
             GET_RESULT.set((sys::JNI_OK, pointer));
             assert!(matches!(
-                unsafe { Environment::open(vm) },
+                unsafe { Environment::open(vm, JavaRuntime::Java21) },
                 Err(Error::InvalidJvmtiEnvironment)
             ));
         }
@@ -944,7 +1017,7 @@ mod tests {
         functions.DisposeEnvironment = Some(failing_dispose);
         env.functions = &functions;
         GET_RESULT.set((sys::JNI_OK, (&mut env as *mut raw::jvmtiEnv).cast()));
-        let mut owned = Some(unsafe { Environment::open(vm).unwrap() });
+        let mut owned = Some(unsafe { Environment::open(vm, JavaRuntime::Java21).unwrap() });
         assert!(matches!(
             owned
                 .as_ref()

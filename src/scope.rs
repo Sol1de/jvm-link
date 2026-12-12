@@ -748,13 +748,13 @@ mod tests {
     #[test]
     fn failed_constructor_keeps_a_closing_connection_for_retry() {
         fixture(false, |vm| unsafe {
-            let connection = crate::Connection::from_vm(vm);
+            let connection = crate::Connection::new(vm);
             let mut attachment = Attachment::enter(vm).unwrap();
             MOCK.with(|m| m.borrow_mut().detach_code = sys::JNI_ERR);
-            let validation =
-                attachment.finish::<(u16, jni::JNIVersion)>(Err(Error::UnsupportedJavaVersion {
-                    detected: 17,
-                }));
+            let validation = attachment
+                .finish::<(crate::connection::JavaRuntime, jni::JNIVersion)>(Err(
+                    Error::UnsupportedJavaVersion { detected: 11 },
+                ));
             let Error::ConnectionFailed { source, connection } =
                 connection.complete_validation(validation).unwrap_err()
             else {
@@ -762,12 +762,14 @@ mod tests {
             };
             assert!(
                 matches!(*source, Error::Cleanup { operation: Some(error), .. }
-                if matches!(*error, Error::UnsupportedJavaVersion { detected: 17 }))
+                if matches!(*error, Error::UnsupportedJavaVersion { detected: 11 }))
             );
             assert!(matches!(
                 connection.with_env(|_| Ok(())),
                 Err(Error::Closing)
             ));
+            #[cfg(feature = "jvmti")]
+            assert!(matches!(connection.jvmti_session(), Err(Error::Closing)));
             MOCK.with(|m| m.borrow_mut().detach_code = 0);
             connection.close().unwrap();
         });

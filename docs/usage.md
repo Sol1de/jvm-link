@@ -6,7 +6,7 @@ Use the generated Rust API documentation for exact signatures and error fields.
 ## Connecting to the host JVM
 
 `unsafe { Connection::connect_existing() }` discovers the JVM in the current
-process and admits Java 21. It neither creates nor destroys a JVM and retains
+process and admits Java 8, 17, or 21. It neither creates nor destroys a JVM and retains
 no permanent caller attachment after successful construction.
 
 The constructor is unsafe because a valid pointer cannot prove that the host
@@ -161,8 +161,9 @@ registry. Release them separately while the JVM is alive.
 ## Optional JVMTI sessions
 
 Enable the `jvmti` Cargo feature to use `JvmtiSession` and `JvmtiCapabilities`.
-The default build uses JNI only. Sessions request JVMTI 21 and expose no raw
-handle. Events are off by default.
+The default build uses JNI only. Sessions request the JVMTI interface matching
+the admitted runtime (JVMTI 1.2 on Java 8, JVMTI 17 on Java 17, JVMTI 21 on
+Java 21) and expose no raw handle. Events are off by default.
 
 Reserve a session with `connection.jvmti_session()`. Keep it in the caller and
 pass it by mutable reference so cleanup errors leave a handle available to retry:

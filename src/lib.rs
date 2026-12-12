@@ -1,6 +1,6 @@
-//! Borrow an existing Java 21 JVM on Windows x64 without owning its lifetime.
+//! Borrow an existing JVM (Java 8, 17, or 21) on Windows x64 without owning its lifetime.
 //!
-//! The host must already have loaded `jvm.dll` and started Java 21. This crate
+//! The host must already have loaded `jvm.dll` and started Java 8, 17, or 21. This crate
 //! never creates or destroys a JVM. JNI types are reexported through [`jni`].
 //!
 //! ```no_run

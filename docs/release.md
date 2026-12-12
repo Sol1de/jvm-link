@@ -1,6 +1,6 @@
 # Validation and releases
 
-jvm-link is published under the MIT licence for Windows x64 and Java 21.
+jvm-link is published under the MIT licence for Windows x64 and Java 8, 17 and 21.
 The default build uses JNI only; validate the optional `jvmti` feature alongside
 it for every release. The package version lives in `Cargo.toml`.
 
@@ -25,7 +25,7 @@ same debug/release and feature combinations as CI, run
 `debug` with `release` and `jni` with `jvmti` as needed. Set
 `$env:RUSTDOCFLAGS = '-D warnings'` to deny documentation warnings as CI does.
 Check the adapter's formatting with
-`cargo fmt --check --manifest-path tests/java21-host/Cargo.toml` too.
+`cargo fmt --check --manifest-path tests/java-host/Cargo.toml` too.
 
 These checks do not start a JVM. Unit tests inject allocation, pointer,
 attachment, detachment and JVMTI disposal failures. Doctests compile valid
@@ -33,12 +33,15 @@ consumers and reject escaping or transferring local environments/references;
 with JVMTI they also reject moving a session to another thread. Compilation
 and injected tests do not establish real-JVM cleanup behavior.
 
-### Java 21 integration host
+### Java 8, 17 and 21 integration hosts
 
-Use an explicit Java 21 JDK path rather than the Java version on `PATH`:
+Use an explicit JDK or JRE path rather than the Java version on `PATH` (pass
+`-JavacHome` to compile with another JDK's `javac --release` when testing a JRE):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/java21-host/run.ps1 -JavaHome 'C:\path\to\jdk-21'
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/java-host/run.ps1 -JavaHome 'C:\path\to\jdk-8' -ExpectedJava 8
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/java-host/run.ps1 -JavaHome 'C:\path\to\jdk-17' -ExpectedJava 17
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/java-host/run.ps1 -JavaHome 'C:\path\to\jdk-21' -ExpectedJava 21
 ```
 
 Run all four combinations: no switches, `-Release`, `-Jvmti`, and both switches.
@@ -69,8 +72,9 @@ The host checks:
   retransformation of an already loaded class, and restoration after disable.
 
 Detach, event-disable and disposal failures, callback draining and owner-thread
-retries use injected unit tests. Changing the version property on Java 21
-checks admission policy but does not establish Java 8/17 support.
+retries use injected unit tests. Changing the version property inside one host
+checks admission policy but does not substitute for separate real-JVM runs on
+each supported Java version.
 
 ## Continuous integration
 
@@ -78,10 +82,10 @@ checks admission policy but does not establish Java 8/17 support.
 requests and manual dispatches. Four Windows jobs combine debug/release with
 JNI-only/JVMTI. They check formatting, Cargo check, Clippy with warnings denied,
 unit tests, doctests, documentation with warnings denied, isolated package
-verification, adapter linting and the checked Java 21 host.
+verification, adapter linting and the checked Java 8, 17 and 21 hosts.
 
 Cargo checks are delegated to `.github/scripts/validate.ps1`; adapter validation
-and host execution use `.github/scripts/java21-host.ps1`. Triggers, permissions,
+and host execution use `.github/scripts/java-host.ps1`. Triggers, permissions,
 job dependencies, secrets and the publication command remain in the workflow.
 
 The debug/JNI job also runs the release automation regression tests:
@@ -99,7 +103,7 @@ retention of an existing tag on a different commit.
 ## Preparing the next release
 
 1. Update `package.version` in `Cargo.toml` and refresh both the root `Cargo.lock`
-   and `tests/java21-host/Cargo.lock`. Published versions cannot be overwritten;
+   and `tests/java-host/Cargo.lock`. Published versions cannot be overwritten;
    the workflow does not bump versions automatically.
 2. Update documentation for changed behavior. Keep safety obligations, error
    handling and examples aligned with the API and tests.

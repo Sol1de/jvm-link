@@ -27,11 +27,6 @@ jobs:
       - name: Release workflow tests
         if: matrix.profile == 'debug' && matrix.features == 'jni'
         run: ./.github/tests/release-workflow.ps1
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '21'
-          architecture: x64
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -40,11 +35,30 @@ jobs:
         run: |
           cargo fmt --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo fmt --check --manifest-path tests/java21-host/Cargo.toml
+          cargo fmt --check --manifest-path tests/java-host/Cargo.toml
       - name: Check, lint, test, document and package
         run: ./.github/scripts/validate.ps1 -BuildProfile '${{ matrix.profile }}' -Features '${{ matrix.features }}'
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '8'
+          architecture: x64
+      - name: Java 8 host with checked JNI
+        run: ./.github/scripts/java-host.ps1 -BuildProfile '${{ matrix.profile }}' -Features '${{ matrix.features }}' -ExpectedJava 8
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          architecture: x64
+      - name: Java 17 host with checked JNI
+        run: ./.github/scripts/java-host.ps1 -BuildProfile '${{ matrix.profile }}' -Features '${{ matrix.features }}' -ExpectedJava 17
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          architecture: x64
       - name: Java 21 host with checked JNI
-        run: ./.github/scripts/java21-host.ps1 -BuildProfile '${{ matrix.profile }}' -Features '${{ matrix.features }}'
+        run: ./.github/scripts/java-host.ps1 -BuildProfile '${{ matrix.profile }}' -Features '${{ matrix.features }}' -ExpectedJava 21
 
   publish:
     name: Publish to crates.io and tag

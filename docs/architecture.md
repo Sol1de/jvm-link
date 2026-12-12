@@ -67,25 +67,28 @@ Three versions have different roles:
 
 | Version | Current role |
 | --- | --- |
-| Java runtime | Only Java 21 is admitted. |
+| Java runtime | Java 8, 17 and 21 are admitted. |
 | JNI interface | JNI 1.8 is requested for baseline calls; the reported interface must be at least 1.8. |
+| JVMTI interface (`jvmti` feature) | JVMTI 1.2 on Java 8, JVMTI 17 on Java 17 and JVMTI 21 on Java 21; `SetEventCallbacks` passes the runtime's exact callback-table prefix size. |
 | Rust binding | `jni` 0.22.4 supplies the Rust types and wrappers. |
 
 `GetVersion` reports the JNI interface, not the Java runtime. Connection
-validation uses a technical scope to read and parse `java.specification.version`.
-Only 21 is admitted; missing or invalid values are not silently treated as 21.
+validation uses a technical scope to read and parse `java.specification.version`
+(`"1.8"` normalizes to `8`). Only Java 8, 17 and 21 are admitted; missing or
+invalid values are not silently treated as a supported version.
 Host code can modify this property, so it cannot replace JNI capability checks.
-Each successful connection retains the detected Java and JNI versions.
+Each successful connection retains the admitted Java runtime and detected JNI version.
 
 On validation failure the connection becomes Closing. If cleanup is outstanding,
 `ConnectionFailed` returns the cause and a connection for owner-thread retries.
 No operation is admitted on that failed connection.
 
 Supporting another runtime requires reviewing binding compatibility, actual JNI
-calls and runtime differences, updating the centralized admission policy, and
-running dedicated real-host tests. Discovery, connections and ownership stay
-shared. Java 8/17 support means separate host executions, not managing multiple
-JVMs in one process. Check interface availability before introducing newer calls.
+and JVMTI calls and runtime differences, updating the centralized admission
+policy (`JavaRuntime`), and running dedicated real-host tests. Discovery,
+connections and ownership stay shared. Multi-version support means separate host
+executions, not managing multiple JVMs in one process. Check interface
+availability before introducing newer calls.
 
 ## Scope ownership and concurrency
 

@@ -1,7 +1,7 @@
 # jvm-link
 
 A Rust library for borrowing a JVM **already running in the current process**,
-on Windows x64. Java 21 is supported; Java 8 and 17 are not. The host owns the
+on Windows x64. Java 8, 17 and 21 are supported. The host owns the
 JVM throughout its lifetime. jvm-link never creates or destroys it.
 
 The library provides an opaque `Connection`, scoped JNI operations, attachment
@@ -19,7 +19,7 @@ jvm-link = "0.2"
 ```
 
 Run from native code inside a host process that has already loaded `jvm.dll`
-and started Java 21:
+and started Java 8, 17 or 21:
 
 ```rust,no_run
 use jvm_link::{Connection, Result};
@@ -58,6 +58,6 @@ shutdown. See the [usage guide](docs/usage.md) for these error paths and JVMTI.
 
 Run Cargo from the project root on Windows x64. The
 [release guide](docs/release.md#local-validation) lists local checks and the
-debug/release, JNI-only/JVMTI validation matrix, including the dedicated Java 21
-host with `-Xcheck:jni`. Compile-time checks and real-JVM checks establish
-different guarantees and are reported separately.
+debug/release, JNI-only/JVMTI validation matrix, including the dedicated Java 8,
+17 and 21 hosts with `-Xcheck:jni`. Compile-time checks and real-JVM checks
+establish different guarantees and are reported separately.
