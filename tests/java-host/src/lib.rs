@@ -1,4 +1,4 @@
-//! Technical Java 21 adapter: compiles private discovery and scope modules unchanged.
+//! Technical Java 8/17/21 adapter: compiles private discovery and scope modules unchanged.
 use jvm_link::{Connection, DiscoveryError, Error, Result};
 
 #[path = "../../../src/config.rs"]
@@ -14,7 +14,7 @@ mod scope;
 mod vm_lookup;
 
 /// # Safety
-/// Called only by DiscoveryHost on its live Java 21 VM.
+/// Called only by DiscoveryHost on its live supported JVM.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_DiscoveryHost_check(
     env: *mut jni::sys::JNIEnv,
@@ -58,7 +58,7 @@ pub unsafe extern "system" fn Java_DiscoveryHost_check(
 }
 
 /// # Safety
-/// Called only by DiscoveryHost on its live Java 21 VM.
+/// Called only by DiscoveryHost on its live supported JVM.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_DiscoveryHost_admission(
     _: *mut jni::sys::JNIEnv,
@@ -67,7 +67,7 @@ pub unsafe extern "system" fn Java_DiscoveryHost_admission(
     std::panic::catch_unwind(|| match unsafe { Connection::connect_existing() } {
         Ok(connection) => {
             connection.close().unwrap();
-            21
+            1
         }
         Err(Error::UnsupportedJavaVersion { detected }) => -i32::from(detected),
         Err(Error::JavaVersionUndetermined) => 0,
@@ -559,7 +559,7 @@ unsafe fn exercise_allocation_failures(vm: std::ptr::NonNull<jni::sys::JavaVM>) 
                     &[],
                 )?;
                 let raw = env.get_raw();
-                // Java 21 supplies the JNI 1.6 table prefix; no newer slot is read.
+                // Supported JVMs (Java 8, 17, 21) supply the JNI 1.6 table prefix; no newer slot is read.
                 let mut table = (**raw).v1_6;
                 match failure {
                     0 => table.NewGlobalRef = no_memory,
